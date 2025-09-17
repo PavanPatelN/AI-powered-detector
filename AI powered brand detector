@@ -1,0 +1,119 @@
+# --- INSTALL DEPENDENCIES ---
+!pip install ultralytics easyocr openai-whisper python-Levenshtein ffmpeg-python
+
+import os, subprocess, json
+from ultralytics import YOLO
+import easyocr
+import whisper
+from difflib import get_close_matches
+from pathlib import Path
+from PIL import Image
+
+# --- LOAD MODELS ---
+print("Loading models... (this may take a minute)")
+yolo = YOLO("yolov8n.pt")   # Small YOLO model (generic objects for now)
+ocr = easyocr.Reader(['en'])
+asr = whisper.load_model("base")
+
+# --- SAMPLE BRAND LIST + MOCK PRODUCT DATA ---
+brands = ["Nike", "Adidas", "Puma", "Apple", "Samsung", "Pepsi", "Coca-Cola", "Gucci", "Louis Vuitton"]
+
+product_db = {
+    "Nike": {"product": "Nike Running Shoes", "link": "https://nike.com/shoes", "coupon": "NIKE20"},
+    "Adidas": {"product": "Adidas Sportswear", "link": "https://adidas.com", "coupon": "ADI15"},
+    "Apple": {"product": "iPhone 15", "link": "https://apple.com/iphone", "coupon": "APPLE5"},
+    "Samsung": {"product": "Samsung Galaxy S24", "link": "https://samsung.com/galaxy", "coupon": "SAM10"},
+    "Gucci": {"product": "Gucci Handbag", "link": "https://gucci.com/bags", "coupon": "GUCCI25"},
+}
+
+# --- UTILS ---
+def extract_frames(video_path, out_dir="frames", fps=1):
+    Path(out_dir).mkdir(exist_ok=True)
+    cmd = f"ffmpeg -i {video_path} -vf fps={fps} {out_dir}/frame_%04d.jpg -hide_banner -loglevel error"
+    subprocess.run(cmd, shell=True)
+    return sorted([str(p) for p in Path(out_dir).glob("*.jpg")])
+
+def detect_objects(frame_paths):
+    detections = []
+    for p in frame_paths:
+        results = yolo(p, verbose=False)[0]
+        for box in results.boxes:
+            detections.append({
+                "frame": p,
+                "conf": float(box.conf),
+                "cls": int(box.cls)
+            })
+    return detections
+
+def run_ocr(frame_paths):
+    texts = []
+    for p in frame_paths:
+        result = ocr.readtext(p, detail=0)
+        texts.extend(result)
+    return texts
+
+def run_asr(video_path):
+    res = asr.transcribe(video_path)
+    return res["text"]
+
+def fuzzy_match_brand(text, brand_list, cutoff=0.6):
+    match = get_close_matches(text, brand_list, n=1, cutoff=cutoff)
+    return match[0] if match else None
+
+# --- AI SHOPPING AGENT ---
+def generate_agent_suggestions(found_brands):
+    responses = []
+    for b in found_brands:
+        if b in product_db:
+            item = product_db[b]
+            responses.append(
+                f"🛍️ I spotted **{b}**! Check out [{item['product']}]({item['link']}) "
+                f"and use coupon **{item['coupon']}** for a discount."
+            )
+        else:
+            responses.append(f"👀 I detected **{b}**, but I don’t have product info yet.")
+    return responses
+
+# --- MAIN PIPELINE ---
+def process_video(video_path):
+    print("Extracting frames...")
+    frames = extract_frames(video_path, fps=1)
+
+    print("Running YOLO detections...")
+    detections = detect_objects(frames)
+
+    print("Running OCR...")
+    ocr_texts = run_ocr(frames)
+
+    print("Running speech recognition...")
+    transcript = run_asr(video_path)
+
+    found_brands = set()
+    for txt in ocr_texts + transcript.split():
+        match = fuzzy_match_brand(txt.capitalize(), brands)
+        if match:
+            found_brands.add(match)
+
+    suggestions = generate_agent_suggestions(found_brands)
+
+    return {
+        "brands_detected": list(found_brands),
+        "detections_raw": detections[:5],
+        "transcript_sample": transcript[:200],
+        "ai_agent_suggestions": suggestions
+    }
+
+# --- UPLOAD + RUN ---
+print("✅ Setup complete. Now upload your reel video (MP4 recommended).")
+
+from google.colab import files
+uploaded = files.upload()
+video_path = list(uploaded.keys())[0]
+
+print(f"\n📌 Video uploaded: {video_path}")
+print("➡️ Running AI shopping agent...")
+
+results = process_video(video_path)
+
+print("\n=== FINAL RESULTS ===")
+print(json.dumps(results, indent=2))
